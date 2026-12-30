@@ -1,0 +1,58 @@
+name: Sync and test
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '37 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency: package-sync
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      test: ${{ steps.update.outputs.test }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check release archives and regenerate metadata
+        run: python3 .github/sync.py scoop-bucket ${{ github.event_name != 'schedule' && '--verify' || '' }}
+      - id: update
+        name: Commit changed metadata
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git add VERSION bucket/tailcat-easy.json
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Update Easy Tailcat to $(cat VERSION)"
+            gh auth setup-git
+            git push origin HEAD:main
+            echo 'test=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
+            echo 'test=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  install:
+    needs: sync
+    if: needs.sync.outputs.test == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Install, test and remove via Scoop
+        shell: pwsh
+        run: |
+          Invoke-RestMethod https://raw.githubusercontent.com/ScoopInstaller/Install/e983215f03f87e63e341337fe106fb5fc9c35bd1/install.ps1 -OutFile "$env:RUNNER_TEMP\install.ps1"
+          & "$env:RUNNER_TEMP\install.ps1" -RunAsAdmin
+          $env:PATH = "$HOME\scoop\shims;$env:PATH"
+          scoop bucket add tailcat-easy https://github.com/tailcat-easy/scoop-bucket
+          scoop install tailcat-easy/tailcat-easy
+          $expected = (Get-Content "$HOME\scoop\buckets\tailcat-easy\VERSION").Trim()
+          if (!(tailcat-easy version | Out-String).Contains($expected)) { throw 'Wrong version' }
+          if (!(Test-Path "$HOME\scoop\apps\tailcat-easy\current\EasyTailcat.exe")) { throw 'Missing GUI' }
+          scoop uninstall tailcat-easy
